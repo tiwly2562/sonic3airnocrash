@@ -1,0 +1,751 @@
+diff --git a/Oxygen/lemonscript/source/lemon/runtime/Runtime.cpp b/Oxygen/lemonscript/source/lemon/runtime/Runtime.cpp
+index b587aa6..2983245 100644
+--- a/Oxygen/lemonscript/source/lemon/runtime/Runtime.cpp
++++ b/Oxygen/lemonscript/source/lemon/runtime/Runtime.cpp
+@@ -283,8 +283,9 @@ namespace lemon
+ 
+ 	int64* Runtime::accessGlobalVariableValue(const GlobalVariable& variable)
+ 	{
+-		RMX_CHECK(variable.isA<GlobalVariable>(), "Variable " << variable.getName() << " is not a global variable", return nullptr);
++		RMX_SOFT_CHECK(variable.isA<GlobalVariable>(), "Variable " << variable.getName() << " is not a global variable", return nullptr);
+ 		const size_t offset = variable.getStaticMemoryOffset();
++		RMX_SOFT_CHECK(offset + sizeof(int64) <= mStaticMemory.size(), "Global variable offset out of range", return nullptr);
+ 		return (int64*)&mStaticMemory[offset];
+ 	}
+ 
+@@ -292,7 +293,14 @@ namespace lemon
+ 	{
+ 		if (mSelectedControlFlow->mLocalVariablesSize + runtimeFunction.mFunction->mLocalVariablesByID.size() > ControlFlow::VAR_STACK_LIMIT)
+ 		{
+-			throw std::runtime_error("Reached var stack limit, possibly due to recursive function calls");
++			RMX_SOFT_ERROR("Reached var stack limit, wrapping local variables", );
++			mSelectedControlFlow->mLocalVariablesSize = 0;	// Older frames' locals get overwritten
++		}
++
++		if (mSelectedControlFlow->mCallStack.count >= 0x1000)
++		{
++			RMX_SOFT_ERROR("Call stack limit reached, replacing top frame", );
++			mSelectedControlFlow->mCallStack.pop_back();
+ 		}
+ 
+ 		// Push new state to call stack
+@@ -301,7 +309,7 @@ namespace lemon
+ 		state.mBaseCallIndex = baseCallIndex;
+ 		state.mProgramCounter = runtimeFunction.getFirstRuntimeOpcode();
+ 		state.mLocalVariablesStart = mSelectedControlFlow->mLocalVariablesSize;
+-		RMX_ASSERT(nullptr != state.mProgramCounter, "Invalid program counter in function " << runtimeFunction.mFunction->getName());
++		RMX_SOFT_CHECK(nullptr != state.mProgramCounter, "Invalid program counter in function " << runtimeFunction.mFunction->getName(), mSelectedControlFlow->mCallStack.pop_back());
+ 	}
+ 
+ 	void Runtime::callFunction(const Function& function, size_t baseCallIndex)
+@@ -311,7 +319,9 @@ namespace lemon
+ 			case Function::Type::SCRIPT:
+ 			{
+ 				const ScriptFunction& func = function.as<ScriptFunction>();
+-				callRuntimeFunction(*getRuntimeFunction(func));
++				RuntimeFunction* runtimeFunction = getRuntimeFunction(func);
++				RMX_SOFT_CHECK(nullptr != runtimeFunction, "Skipping call of function that failed to build", break);
++				callRuntimeFunction(*runtimeFunction);
+ 				break;
+ 			}
+ 
+@@ -341,7 +351,7 @@ namespace lemon
+ 	bool Runtime::callFunctionAtLabel(const ScriptFunction& function, const ScriptFunction::Label& label)
+ 	{
+ 		RuntimeFunction* runtimeFunction = getRuntimeFunction(function);
+-		RMX_ASSERT(nullptr != runtimeFunction, "Got invalid runtime function");
++		RMX_SOFT_CHECK(nullptr != runtimeFunction, "Got invalid runtime function", return false);
+ 		callRuntimeFunction(*runtimeFunction);
+ 
+ 		// Build up scope accordingly (all local variables will have a value of zero, though)
+@@ -355,7 +365,7 @@ namespace lemon
+ 		//}
+ 		memset(&mSelectedControlFlow->mLocalVariablesBuffer[mSelectedControlFlow->mLocalVariablesSize], 0, numLocalVars * sizeof(int64));
+ 		mSelectedControlFlow->mLocalVariablesSize += numLocalVars;
+-		RMX_CHECK(mSelectedControlFlow->mLocalVariablesSize <= ControlFlow::VAR_STACK_LIMIT, "Reached var stack limit, probably due to recursive function calls", RMX_REACT_THROW);
++		RMX_SOFT_CHECK(mSelectedControlFlow->mLocalVariablesSize <= ControlFlow::VAR_STACK_LIMIT, "Reached var stack limit", );
+ 		mSelectedControlFlow->mCallStack.back().mProgramCounter = runtimeFunction->translateToRuntimeProgramCounter(label.mOffset);
+ 		return true;
+ 	}
+@@ -408,6 +418,7 @@ namespace lemon
+ 			// Push parameters accordingly
+ 			for (const FunctionCallParameters::Parameter& param : params.mParams)
+ 			{
++				// [SIGSEGV] Unchecked value stack push
+ 				mSelectedControlFlow->pushValueStack(param.mStorage);
+ 			}
+ 
+@@ -450,6 +461,7 @@ namespace lemon
+ 			return;
+ 		}
+ 
++		// [SIGSEGV] Opcode handlers, jump targets and cached function pointers are trusted; corrupted opcodes or local variable offsets can fault
+ 		RuntimeOpcodeContext context;
+ 		context.mControlFlow = mSelectedControlFlow;
+ 		mActiveControlFlow = mSelectedControlFlow;
+@@ -469,7 +481,7 @@ namespace lemon
+ 			//  -> That's why this check is only active in debug builds
+ 			if (state.mProgramCounter > state.mRuntimeFunction->mRuntimeOpcodeBuffer.getEnd())
+ 			{
+-				RMX_ASSERT(false, "Program counter exceeded the end of function");
++				RMX_SOFT_ERROR("Program counter exceeded the end of function", );
+ 				returnFromFunction();
+ 				result.mResult = ExecuteResult::Result::HALT;
+ 				mActiveControlFlow = nullptr;
+@@ -477,13 +489,13 @@ namespace lemon
+ 			}
+ 		#endif
+ 
+-			RMX_CHECK(mSelectedControlFlow->mValueStackPtr >= mSelectedControlFlow->mValueStackStart, "Value stack error: Removed elements from empty stack", mSelectedControlFlow->mValueStackPtr = mSelectedControlFlow->mValueStackStart);
+-			RMX_CHECK(mSelectedControlFlow->mValueStackPtr < &mSelectedControlFlow->mValueStackBuffer[ControlFlow::VALUE_STACK_LAST_INDEX], "Value stack error: Too many elements", mSelectedControlFlow->mValueStackPtr = &mSelectedControlFlow->mValueStackBuffer[0x77]);
++			// [SIGSEGV] Value stack is only checked between functions; a large under/overflow inside one function is not caught
++			RMX_SOFT_CHECK(mSelectedControlFlow->mValueStackPtr >= mSelectedControlFlow->mValueStackStart, "Value stack error: Removed elements from empty stack", mSelectedControlFlow->mValueStackPtr = mSelectedControlFlow->mValueStackStart);
++			RMX_SOFT_CHECK(mSelectedControlFlow->mValueStackPtr < &mSelectedControlFlow->mValueStackBuffer[ControlFlow::VALUE_STACK_LAST_INDEX], "Value stack error: Too many elements", mSelectedControlFlow->mValueStackPtr = &mSelectedControlFlow->mValueStackBuffer[0x77]);
+ 
+-			RMX_ASSERT(mSelectedControlFlow->mLocalVariablesSize <= ControlFlow::VAR_STACK_LIMIT, "Reached var stack limit");
++			RMX_SOFT_CHECK(mSelectedControlFlow->mLocalVariablesSize <= ControlFlow::VAR_STACK_LIMIT, "Reached var stack limit", mSelectedControlFlow->mLocalVariablesSize = ControlFlow::VAR_STACK_LIMIT);
+ 			mSelectedControlFlow->mCurrentLocalVariables = reinterpret_cast<uint8*>(&mSelectedControlFlow->mLocalVariablesBuffer[state.mLocalVariablesStart]);
+-			RMX_ASSERT(nullptr != mSelectedControlFlow->mCurrentLocalVariables, "Reached var stack limit");
+-
++			
+ 			context.mOpcode = (const RuntimeOpcode*)state.mProgramCounter;
+ 
+ 			// Inner loop
+@@ -581,6 +593,13 @@ namespace lemon
+ 						const Function* func = handleResultCall(*context.mOpcode);
+ 						if (result.handleCall(func, callTarget))
+ 						{
++							// Without this, endless recursion would never give control back
++							if (result.mStepsExecuted >= stepsLimit)
++							{
++								mActiveControlFlow = nullptr;
++								return;
++							}
++
+ 							// Restart the outer loop now that the running function has changed
+ 							stayInsideInnerLoop = false;
+ 							break;
+@@ -659,7 +678,10 @@ namespace lemon
+ 					}
+ 
+ 					default:
+-						throw std::runtime_error("Unhandled opcode");
++						RMX_SOFT_ERROR("Unhandled opcode, returning from function", );
++						returnFromFunction();
++						mActiveControlFlow = nullptr;
++						return;
+ 				}
+ 			}
+ 		}
+@@ -751,6 +773,7 @@ namespace lemon
+ 		uint16 version = 0x01;
+ 		if (serializer.isReading())
+ 		{
++			// [SIGSEGV] An empty or truncated runtime state can be read past its end
+ 			const uint32 signature = *(const uint32*)serializer.peek();
+ 			if (signature == SIGNATURE)
+ 			{
+@@ -775,6 +798,7 @@ namespace lemon
+ 			serializer.serializeAs<uint32>(controlFlow.mCallStack.count);
+ 			if (serializer.isReading())
+ 			{
++				RMX_SOFT_CHECK(controlFlow.mCallStack.count <= 0x1000, "Corrupt call stack size in runtime state", controlFlow.mCallStack.count = 0; return false);
+ 				controlFlow.mCallStack.resize(controlFlow.mCallStack.count);
+ 				for (int i = 0; i < (int)controlFlow.mCallStack.count; ++i)
+ 				{
+@@ -801,17 +825,19 @@ namespace lemon
+ 					}
+ 
+ 					RuntimeFunction* runtimeFunction = getRuntimeFunction(function->as<ScriptFunction>());
++					RMX_SOFT_CHECK(nullptr != runtimeFunction, "Function in runtime state failed to build", controlFlow.mCallStack.clear(); return false);
+ 					controlFlow.mCallStack[i].mRuntimeFunction = runtimeFunction;
+ 					controlFlow.mCallStack[i].mProgramCounter = runtimeFunction->translateToRuntimeProgramCounter(serializer.read<uint32>());
+ 
+ 					controlFlow.mCallStack[i].mLocalVariablesStart = controlFlow.mLocalVariablesSize;
+ 					const size_t numLocalVars = serializer.read<uint32>();
+-					for (size_t k = controlFlow.mLocalVariablesSize; k < controlFlow.mLocalVariablesSize + numLocalVars; ++k)
++					// Consume all values, but only store what fits
++					for (size_t k = 0; k < numLocalVars; ++k)
+ 					{
+-						controlFlow.mLocalVariablesBuffer[k] = serializer.read<int64>();
++						const int64 value = serializer.read<int64>();
++						if (controlFlow.mLocalVariablesSize < ControlFlow::VAR_STACK_LIMIT)
++							controlFlow.mLocalVariablesBuffer[controlFlow.mLocalVariablesSize++] = value;
+ 					}
+-					controlFlow.mLocalVariablesSize += numLocalVars;
+-					RMX_CHECK(controlFlow.mLocalVariablesSize <= ControlFlow::VAR_STACK_LIMIT, "Reached var stack limit, probably due to recursive function calls", RMX_REACT_THROW);
+ 				}
+ 
+ 				// Make corrections to the program counters for the case that the call points changed
+@@ -830,7 +856,8 @@ namespace lemon
+ 					serializer.writeAs<uint32>(controlFlow.mCallStack[i].mRuntimeFunction->translateFromRuntimeProgramCounter(controlFlow.mCallStack[i].mProgramCounter));
+ 
+ 					const size_t localVarsStart = controlFlow.mCallStack[i].mLocalVariablesStart;
+-					const size_t localVarsEnd = ((size_t)(i+1) < controlFlow.mCallStack.count) ? controlFlow.mCallStack[i+1].mLocalVariablesStart : controlFlow.mLocalVariablesSize;
++					size_t localVarsEnd = ((size_t)(i+1) < controlFlow.mCallStack.count) ? controlFlow.mCallStack[i+1].mLocalVariablesStart : controlFlow.mLocalVariablesSize;
++					localVarsEnd = std::max(localVarsEnd, localVarsStart);	// Can be lower after a var stack wrap
+ 					serializer.writeAs<uint32>(localVarsEnd - localVarsStart);
+ 					for (size_t k = localVarsStart; k < localVarsEnd; ++k)
+ 					{
+@@ -843,10 +870,13 @@ namespace lemon
+ 			if (serializer.isReading())
+ 			{
+ 				const uint32 size = serializer.read<uint32>();
+-				controlFlow.mValueStackPtr = &controlFlow.mValueStackStart[size];
++				const uint32 maxSize = (uint32)(ControlFlow::VALUE_STACK_LAST_INDEX - ControlFlow::VALUE_STACK_FIRST_INDEX - 1);
++				controlFlow.mValueStackPtr = &controlFlow.mValueStackStart[std::min(size, maxSize)];
+ 				for (uint32 i = 0; i < size; ++i)
+ 				{
+-					controlFlow.mValueStackStart[i] = serializer.read<uint64>();
++					const uint64 value = serializer.read<uint64>();
++					if (i < maxSize)
++						controlFlow.mValueStackStart[i] = value;
+ 				}
+ 			}
+ 			else
+@@ -907,12 +937,13 @@ namespace lemon
+ 				for (size_t i = 0; i < numGlobalsShared; ++i)
+ 				{
+ 					const int64 value = serializer.read<uint64>();
+-					RMX_CHECK(i < numGlobals, "Invalid global variable index", continue);
++					RMX_SOFT_CHECK(i < numGlobals, "Invalid global variable index", continue);
+ 					Variable* variable = mProgram->getGlobalVariables()[i];
+ 					if (variable->isA<GlobalVariable>())
+ 					{
+ 						const size_t offset = variable->as<GlobalVariable>().getStaticMemoryOffset();
+-						memcpy(&mStaticMemory[offset], &value, sizeof(int64));
++						if (offset < mStaticMemory.size())
++							memcpy(&mStaticMemory[offset], &value, sizeof(int64));
+ 					}
+ 				}
+ 				if (numGlobalsSerialized > numGlobals)
+diff --git a/Oxygen/oxygenengine/source/oxygen/simulation/CodeExec.cpp b/Oxygen/oxygenengine/source/oxygen/simulation/CodeExec.cpp
+index e061c80..94f2e6f 100644
+--- a/Oxygen/oxygenengine/source/oxygen/simulation/CodeExec.cpp
++++ b/Oxygen/oxygenengine/source/oxygen/simulation/CodeExec.cpp
+@@ -223,6 +223,7 @@ void CodeExec::CallFrameTracking::writeCurrentCallStack(std::vector<uint64>& out
+ 	for (int i = (int)mCallStack.size() - 1; i >= 0; --i)
+ 	{
+ 		const lemon::Function* function = mCallFrames[mCallStack[i]].mFunction;
++		// [SIGSEGV] Call frame function pointers are trusted; stale ones (e.g. after a script reload) can fault
+ 		outCallStack.push_back((nullptr != function) ? function->getName().getHash() : 0);
+ 	}
+ }
+@@ -234,6 +235,7 @@ void CodeExec::CallFrameTracking::writeCurrentCallStack(std::vector<std::string>
+ 	for (int i = (int)mCallStack.size() - 1; i >= 0; --i)
+ 	{
+ 		const lemon::Function* function = mCallFrames[mCallStack[i]].mFunction;
++		// [SIGSEGV] Call frame function pointers are trusted; stale ones (e.g. after a script reload) can fault
+ 		outCallStack.push_back((nullptr != function) ? std::string(function->getName().getString()) : "");
+ 	}
+ }
+@@ -409,7 +411,7 @@ void CodeExec::reinitRuntime(const LemonScriptRuntime::CallStackWithLabels* enfo
+ 			for (const auto& pair : *enforcedCallStack)
+ 			{
+ 				success = mLemonScriptRuntime.callFunctionByNameAtLabel(pair.first, pair.second, true);
+-				RMX_CHECK(success, "Could not apply previous lemon script stack", );
++				RMX_SOFT_CHECK(success, "Could not apply previous lemon script stack", );
+ 			}
+ 		}
+ 
+@@ -418,9 +420,11 @@ void CodeExec::reinitRuntime(const LemonScriptRuntime::CallStackWithLabels* enfo
+ 		{
+ 			std::vector<uint32> callstack;
+ 			uint32 stackPointer = mEmulatorInterface.getRegister(EmulatorInterface::Register::A7);
+-			RMX_CHECK((stackPointer & 0x00ff0000) == 0x00ff0000, "Stack pointer in register A7 is not pointing to a RAM address", );
++			RMX_SOFT_CHECK((stackPointer & 0x00ff0000) == 0x00ff0000, "Stack pointer in register A7 is not pointing to a RAM address", );
+ 			stackPointer |= 0xffff0000;
+-			RMX_CHECK(stackPointer >= GameProfile::instance().mAsmStackRange.first && stackPointer <= GameProfile::instance().mAsmStackRange.second, "Stack pointer in register A7 is not inside the ASM stack range", );
++			RMX_SOFT_CHECK(stackPointer >= GameProfile::instance().mAsmStackRange.first && stackPointer <= GameProfile::instance().mAsmStackRange.second, "Stack pointer in register A7 is not inside the ASM stack range", );
++			// Clamp so a garbage A7 can't produce a runaway scan
++			stackPointer = std::max(stackPointer, GameProfile::instance().mAsmStackRange.first);
+ 			for (uint32 stackPos = GameProfile::instance().mAsmStackRange.second - 4; stackPos >= stackPointer; stackPos -= 4)
+ 			{
+ 				callstack.push_back(mEmulatorInterface.readMemory32(stackPos));
+@@ -434,7 +438,7 @@ void CodeExec::reinitRuntime(const LemonScriptRuntime::CallStackWithLabels* enfo
+ 				for (const GameProfile::LemonStackEntry& entry : *lemonStack)
+ 				{
+ 					success = mLemonScriptRuntime.callFunctionByNameAtLabel(entry.mFunctionName, entry.mLabelName, true);
+-					RMX_CHECK(success, "Could not apply lemon script stack", );
++					RMX_SOFT_CHECK(success, "Could not apply lemon script stack", );
+ 				}
+ 			}
+ 			else
+@@ -451,12 +455,12 @@ void CodeExec::reinitRuntime(const LemonScriptRuntime::CallStackWithLabels* enfo
+ 				if (EngineMain::getDelegate().useDeveloperFeatures())
+ 				{
+ 					SDL_SetClipboardText(str.c_str());
+-					RMX_ERROR("Save state stack could not be represented in lemon script:\n" << str << "\n\nSave state stack was copied to the clipboard.", );
++					RMX_SOFT_ERROR("Save state stack could not be represented in lemon script:\n" << str << "\n\nSave state stack was copied to the clipboard.", );
+ 				}
+ 				else
+ 			#endif
+ 				{
+-					RMX_ERROR("Save state stack could not be represented in lemon script:\n" << str, );
++					RMX_SOFT_ERROR("Save state stack could not be represented in lemon script:\n" << str, );
+ 				}
+ 			}
+ 		}
+@@ -583,7 +587,8 @@ bool CodeExec::executeScriptFunction(const std::string& functionName, bool showE
+ 			}
+ 
+ 			// Evaluate the return value
+-			if (nullptr != execData && nullptr != execData->mParams.mReturnType && execData->mParams.mReturnType->getBytes() > 0)
++			if (nullptr != execData && nullptr != execData->mParams.mReturnType && execData->mParams.mReturnType->getBytes() > 0
++					&& mLemonScriptRuntime.getInternalLemonRuntime().getSelectedControlFlowMutable().getValueStackSize() > 0)
+ 			{
+ 				execData->mReturnValueStorage = mLemonScriptRuntime.getInternalLemonRuntime().getSelectedControlFlowMutable().popValueStack<uint64>();
+ 			}
+@@ -675,6 +680,13 @@ void CodeExec::runScript(bool executeSingleFunction, CallFrameTracking* callFram
+ 					// Execution of function finished
+ 					mExecutionState = ExecutionState::YIELDED;
+ 				}
++				else if (mLemonScriptRuntime.getInternalLemonRuntime().canExecuteSteps()
++					&& mLemonScriptRuntime.callFunctionByName("Engine.scriptMainEntryPoint", false))
++				{
++					// The script stack ran empty: restart the main loop instead of freezing
++					RMX_SOFT_ERROR("Script stack ran empty, restarting main entry point", );
++					mExecutionState = ExecutionState::YIELDED;
++				}
+ 				else
+ 				{
+ 					mExecutionState = ExecutionState::HALTED;
+@@ -686,7 +698,7 @@ void CodeExec::runScript(bool executeSingleFunction, CallFrameTracking* callFram
+ 			{
+ 				// Execution got yielded -- this is the usual way to end a frame, i.e. with executeSingleFunction == false
+ 				mExecutionState = ExecutionState::YIELDED;
+-				RMX_CHECK(!executeSingleFunction, "Single function script execution got yielded; don't use yieldExecution inside functions that get called directly from the engine", );
++				RMX_SOFT_CHECK(!executeSingleFunction, "Single function script execution got yielded; don't use yieldExecution inside functions that get called directly from the engine", );
+ 				break;
+ 			}
+ 
+@@ -699,7 +711,7 @@ void CodeExec::runScript(bool executeSingleFunction, CallFrameTracking* callFram
+ 		}
+ 		catch (const std::exception& e)
+ 		{
+-			RMX_ERROR("Caught exception during script execution: " << e.what(), );
++			RMX_SOFT_ERROR("Caught exception during script execution: " << e.what(), );
+ 			mExecutionState = ExecutionState::INTERRUPTED;
+ 			break;
+ 		}
+@@ -802,7 +814,7 @@ bool CodeExec::tryCallAddressHookDev(uint32 address)
+ 		{
+ 			mUnknownAddressesSet.insert(address);
+ 			mUnknownAddressesInOrder.push_back(address);
+-			RMX_ERROR("Call or jump to unknown address " << rmx::hexString(address, 6), );
++			RMX_SOFT_ERROR("Call or jump to unknown address " << rmx::hexString(address, 6), );
+ 		}
+ 		return false;
+ 	}
+@@ -828,7 +840,7 @@ void CodeExec::applyCallFramesToAdd()
+ 	for (const auto& pair : mCallFramesToAdd)
+ 	{
+ 		const bool success = mLemonScriptRuntime.callFunctionByNameAtLabel(pair.first, pair.second, true);
+-		RMX_CHECK(success, "Could not insert outer call frame", continue);
++		RMX_SOFT_CHECK(success, "Could not insert outer call frame", continue);
+ 
+ 		if (nullptr != mActiveCallFrameTracking)
+ 		{
+@@ -855,10 +867,10 @@ void CodeExec::showErrorWithScriptLocation(const std::string& errorText, const s
+ 	std::string locationString = mLemonScriptRuntime.getOwnCurrentScriptLocationString();
+ 	if (locationString.empty())
+ 	{
+-		RMX_ERROR(errorText << "\n" << subText, );
++		RMX_SOFT_ERROR(errorText << "\n" << subText, );
+ 	}
+ 	else
+ 	{
+-		RMX_ERROR(errorText << "\nIn " << locationString << "." << (subText.empty() ? "" : "\n") << subText, );
++		RMX_SOFT_ERROR(errorText << "\nIn " << locationString << "." << (subText.empty() ? "" : "\n") << subText, );
+ 	}
+ }
+diff --git a/Oxygen/oxygenengine/source/oxygen/simulation/EmulatorInterface.cpp b/Oxygen/oxygenengine/source/oxygen/simulation/EmulatorInterface.cpp
+index 5352c43..37a0953 100644
+--- a/Oxygen/oxygenengine/source/oxygen/simulation/EmulatorInterface.cpp
++++ b/Oxygen/oxygenengine/source/oxygen/simulation/EmulatorInterface.cpp
+@@ -58,6 +58,35 @@ namespace emulatorinterface
+ 		}
+ 
+ 	public:
++		static constexpr uint32 SINK_SIZE = 0x400000;
++		std::vector<uint8> mSink;	// Stand-in target for accesses that don't fit anywhere else
++
++		uint8* getSink(uint32 size)
++		{
++			if (mSink.empty())
++			{
++				mSink.resize(SINK_SIZE);
++				for (uint32 i = 0; i < SINK_SIZE; ++i)
++					mSink[i] = (uint8)((i * 37) ^ (i >> 8));
++			}
++			// [SIGSEGV] A size above SINK_SIZE makes the caller run past this buffer
++			RMX_SOFT_CHECK(size <= SINK_SIZE, "Access of " << rmx::hexString(size) << " bytes is larger than any buffer", );
++			return mSink.data();
++		}
++
++		// Returns a pointer with at least "size" valid bytes behind it, wrapping the offset if needed
++		FORCE_INLINE uint8* wrapIntoRegion(uint8* base, uint32 regionSize, uint32 offset, uint32 size)
++		{
++			if (size > regionSize)
++				return getSink(size);
++			if (offset > regionSize - size)
++			{
++				RMX_SOFT_ERROR("Wrapping out-of-range access of " << rmx::hexString(size) << " bytes at offset " << rmx::hexString(offset, 6), );
++				offset %= (regionSize - size + 1);
++			}
++			return base + offset;
++		}
++
+ 		FORCE_INLINE bool isValidMemoryRegion(uint32 address, uint32 size)
+ 		{
+ 			address &= 0x00ffffff;
+@@ -89,37 +118,32 @@ namespace emulatorinterface
+ 			{
+ 				if (MODE == MEMORY_MODE_WRITE_DEV && !mWatches.empty())
+ 					checkWatches(address, size);
+-				address &= 0x00ffff;
+-				RMX_CHECK(address + size <= sizeof(mRam), "Too large memory " << (MODE == MEMORY_MODE_READ ? "read" : "write") << " access of " << rmx::hexString(size) << " bytes at RAM address " << rmx::hexString(0xffff0000 + address), RMX_REACT_THROW);
+-				return &mRam[address];
++				return wrapIntoRegion(mRam, (uint32)sizeof(mRam), address & 0x00ffff, size);
+ 			}
+ 			else if (address < 0x400000)
+ 			{
+-				RMX_CHECK(address + size <= sizeof(mRom), "Too large memory " << (MODE == MEMORY_MODE_READ ? "read" : "write") << " access of " << rmx::hexString(size) << " bytes at ROM address " << rmx::hexString(address, 6), RMX_REACT_THROW);
+-				return &mRom[address];
++				return wrapIntoRegion(mRom, (uint32)sizeof(mRom), address, size);
+ 			}
+ 			else if (address >= 0x800000 && address < 0x900000)
+ 			{
+ 				if (MODE == MEMORY_MODE_WRITE_DEV && !mWatches.empty())
+ 					checkWatches(address, size);
+-				address &= 0x0fffff;
+-				RMX_CHECK(address + size <= sizeof(mSharedMemory), "Too large memory " << (MODE == MEMORY_MODE_READ ? "read" : "write") << " access of " << rmx::hexString(size) << " bytes at shared memory address " << rmx::hexString(0x800000 + address, 6), RMX_REACT_THROW);
+-				if (MODE != MEMORY_MODE_READ)
++				uint8* pointer = wrapIntoRegion(mSharedMemory, (uint32)sizeof(mSharedMemory), address & 0x0fffff, size);
++				if (MODE != MEMORY_MODE_READ && size > 0 && size <= sizeof(mSharedMemory))
+ 				{
+-					if ((address & 0x3fff) + size <= 0x4000)
+-						mSharedMemoryUsage |= (1ull << uint64(address >> 14));
+-					else
+-						mSharedMemoryUsage |= (3ull << uint64(address >> 14));	// Assmuming size is smaller than 16 KB
++					const uint32 offset = (uint32)(pointer - mSharedMemory);
++					for (uint32 page = offset >> 14; page <= (offset + size - 1) >> 14; ++page)
++						mSharedMemoryUsage |= (1ull << page);
+ 				}
+-				return &mSharedMemory[address];
++				return pointer;
+ 			}
+ 			else if (address >= 0xa00000 && address < 0xd00000)
+ 			{
+ 				if (MODE == MEMORY_MODE_WRITE_DEV && (address & 0xfffff0) == 0xc00000)
+-					RMX_ERROR("Unhandled VDP memory " << (MODE == MEMORY_MODE_READ ? "read" : "write") << " to address " << rmx::hexString(address, 6), );
++					RMX_SOFT_ERROR("Unhandled VDP memory write to address " << rmx::hexString(address, 6), );
+ 				static uint64 dummy;
+ 				dummy = 0;
+-				return (uint8*)&dummy;
++				return (size <= sizeof(dummy)) ? (uint8*)&dummy : getSink(size);
+ 			}
+ 			else
+ 			{
+@@ -133,8 +157,11 @@ namespace emulatorinterface
+ 					<< " (" << rmx::hexString(size) << " bytes), retry " << mSafeAbyssRetriesThisFrame);
+ 					return mFallbackBuffer;
+ 				}
+-				RMX_ERROR("Invalid memory access at " << rmx::hexString(address, 6) << " of " << rmx::hexString(size) << " bytes", RMX_REACT_THROW);
+-				return nullptr;
++				RMX_SOFT_ERROR("Invalid memory access at " << rmx::hexString(address, 6) << " of " << rmx::hexString(size) << " bytes", );
++				// Glitch mode: invalid writes trash RAM, invalid reads return ROM data
++				if (MODE == MEMORY_MODE_READ)
++					return wrapIntoRegion(mRom, (uint32)sizeof(mRom), address % (uint32)sizeof(mRom), size);
++				return wrapIntoRegion(mRam, (uint32)sizeof(mRam), address & 0x00ffff, size);
+ 			}
+ 		}
+ 
+@@ -220,6 +247,7 @@ uint32 EmulatorInterface::getRomSize()
+ 	return sizeof(mInternal.mRom);
+ }
+ 
++// [SIGSEGV] These raw base pointers (ROM, RAM, shared, VRAM, VSRAM) are unchecked; callers must bound their own indexing
+ uint8* EmulatorInterface::getRom()
+ {
+ 	return mInternal.mRom;
+@@ -251,6 +279,7 @@ bool EmulatorInterface::isValidMemoryRegion(uint32 address, uint32 size)
+ 	return mInternal.isValidMemoryRegion(address, size);
+ }
+ 
++// [SIGSEGV] Only "size" bytes are guaranteed; a caller that reads or writes more than it asked for can overrun
+ uint8* EmulatorInterface::getMemoryPointer(uint32 address, bool writeAccess, uint32 size)
+ {
+ 	if (writeAccess)
+@@ -331,7 +360,7 @@ void EmulatorInterface::writeMemory64_dev(uint32 address, uint64 value)
+ 
+ uint32& EmulatorInterface::getRegister(size_t index)
+ {
+-	return mInternal.mRegisters[index];
++	return mInternal.mRegisters[index & 15];
+ }
+ 
+ uint32& EmulatorInterface::getRegister(Register reg)
+@@ -366,11 +395,12 @@ uint8* EmulatorInterface::getVRam()
+ 
+ uint16 EmulatorInterface::readVRam16(uint16 vramAddress)
+ {
+-	return *(uint16*)(mInternal.mVRam + vramAddress);
++	return *(uint16*)(mInternal.mVRam + std::min<uint32>(vramAddress, 0xfffe));
+ }
+ 
+ void EmulatorInterface::writeVRam16(uint16 vramAddress, uint16 value)
+ {
++	vramAddress = (uint16)std::min<uint32>(vramAddress, 0xfffe);
+ 	uint16* dst = (uint16*)(mInternal.mVRam + vramAddress);
+ 	*dst = value;
+ 
+@@ -383,17 +413,20 @@ void EmulatorInterface::fillVRam(uint16 vramAddress, uint16 fillValue, uint16 by
+ 	if (bytes == 0)
+ 		return;
+ 
+-	uint16* dst = (uint16*)(mInternal.mVRam + vramAddress);
+-	for (uint16 i = 0; i < bytes; i += 2)
++	// Wraps around at the end of VRAM
++	const uint8* fill = (const uint8*)&fillValue;
++	for (uint32 i = 0; i < bytes; ++i)
+ 	{
+-		*dst = fillValue;
+-		++dst;
++		const uint16 target = (uint16)(vramAddress + i);
++		mInternal.mVRam[target] = fill[i & 1];
++		mInternal.mVRamChangeBits.setBit(target >> 5);
++	}
++	if (bytes & 1)
++	{
++		const uint16 target = (uint16)(vramAddress + bytes);
++		mInternal.mVRam[target] = fill[1];
++		mInternal.mVRamChangeBits.setBit(target >> 5);
+ 	}
+-
+-	// Mark as changed
+-	const size_t bitIndexStart = (vramAddress >> 5);
+-	const size_t bitIndexEnd = ((vramAddress + bytes - 1) >> 5);
+-	mInternal.mVRamChangeBits.setBitsInRange(bitIndexStart, bitIndexEnd);
+ }
+ 
+ void EmulatorInterface::copyFromMemoryToVRam(uint16 vramAddress, uint32 sourceAddress, uint16 bytes)
+@@ -401,18 +434,17 @@ void EmulatorInterface::copyFromMemoryToVRam(uint16 vramAddress, uint32 sourceAd
+ 	if (bytes == 0)
+ 		return;
+ 
+-	uint16* dst = (uint16*)(mInternal.mVRam + vramAddress);
+-	const uint16* src = (uint16*)(mInternal.accessMemory<MEMORY_MODE_READ>(sourceAddress, bytes));
+-	const uint16* end = src + (bytes / 2);
+-	for (; src != end; ++src, ++dst)
++	const uint8* src = mInternal.accessMemory<MEMORY_MODE_READ>(sourceAddress, bytes);
++	// Byte-swapped copy, wrapping around at the end of VRAM
++	for (uint32 i = 0; i + 1 < bytes; i += 2)
+ 	{
+-		*dst = swapBytes16(*src);
++		const uint16 first = (uint16)(vramAddress + i);
++		const uint16 second = (uint16)(vramAddress + i + 1);
++		mInternal.mVRam[first] = src[i + 1];
++		mInternal.mVRam[second] = src[i];
++		mInternal.mVRamChangeBits.setBit(first >> 5);
++		mInternal.mVRamChangeBits.setBit(second >> 5);
+ 	}
+-
+-	// Mark as changed
+-	const size_t bitIndexStart = (vramAddress >> 5);
+-	const size_t bitIndexEnd = ((vramAddress + bytes - 1) >> 5);
+-	mInternal.mVRamChangeBits.setBitsInRange(bitIndexStart, bitIndexEnd);
+ }
+ 
+ BitArray<0x800>& EmulatorInterface::getVRamChangeBits()
+@@ -446,7 +478,7 @@ void EmulatorInterface::getDirectAccessSpecialization(SpecializationResult& outR
+ 		address &= 0x00ffff;
+ 		if (address + size > sizeof(mInternal.mRam))
+ 		{
+-			RMX_ERROR("Too large memory " << (writeAccess ? "write" : "read") << " access of " << rmx::hexString(size) << " bytes at RAM address " << rmx::hexString(0xffff0000 + address, 6), );
++			RMX_SOFT_ERROR("Too large memory " << (writeAccess ? "write" : "read") << " access of " << rmx::hexString(size) << " bytes at RAM address " << rmx::hexString(0xffff0000 + address, 6), );
+ 			outResult.mResult = SpecializationResult::Result::INVALID_ACCESS;
+ 		}
+ 		else
+@@ -459,7 +491,7 @@ void EmulatorInterface::getDirectAccessSpecialization(SpecializationResult& outR
+ 	{
+ 		if (address + size > sizeof(mInternal.mRom))
+ 		{
+-			RMX_ERROR("Too large memory " << (writeAccess ? "write" : "read") << " access of " << rmx::hexString(size) << " bytes at ROM address " << rmx::hexString(address, 6), );
++			RMX_SOFT_ERROR("Too large memory " << (writeAccess ? "write" : "read") << " access of " << rmx::hexString(size) << " bytes at ROM address " << rmx::hexString(address, 6), );
+ 			outResult.mResult = SpecializationResult::Result::INVALID_ACCESS;
+ 		}
+ 		else
+@@ -473,7 +505,7 @@ void EmulatorInterface::getDirectAccessSpecialization(SpecializationResult& outR
+ 		address &= 0x0fffff;
+ 		if (address + size > sizeof(mInternal.mSharedMemory))
+ 		{
+-			RMX_ERROR("Too large memory " << (writeAccess ? "write" : "read") << " access of " << rmx::hexString(size) << " bytes at shared memory address " << rmx::hexString(0x800000 + address, 6), );
++			RMX_SOFT_ERROR("Too large memory " << (writeAccess ? "write" : "read") << " access of " << rmx::hexString(size) << " bytes at shared memory address " << rmx::hexString(0x800000 + address, 6), );
+ 			outResult.mResult = SpecializationResult::Result::INVALID_ACCESS;
+ 		}
+ 		else
+@@ -501,7 +533,7 @@ void EmulatorInterface::getDirectAccessSpecialization(SpecializationResult& outR
+ 			outResult.mResult = SpecializationResult::Result::NO_SPECIALIZATION;
+ 			return;
+ 		}
+-		RMX_ERROR("Invalid memory access at " << rmx::hexString(address, 6) << " of " << rmx::hexString(size) << " bytes", );
++		RMX_SOFT_ERROR("Invalid memory access at " << rmx::hexString(address, 6) << " of " << rmx::hexString(size) << " bytes", );
+ 		outResult.mResult = SpecializationResult::Result::INVALID_ACCESS;
+ 	}
+ }
+diff --git a/Oxygen/oxygenengine/source/oxygen/simulation/LemonScriptProgram.cpp b/Oxygen/oxygenengine/source/oxygen/simulation/LemonScriptProgram.cpp
+index 4b8eef1..defee7e 100644
+--- a/Oxygen/oxygenengine/source/oxygen/simulation/LemonScriptProgram.cpp
++++ b/Oxygen/oxygenengine/source/oxygen/simulation/LemonScriptProgram.cpp
+@@ -601,7 +601,7 @@ void LemonScriptProgram::collectHooksFromFunctions(const lemon::GlobalsLookup& g
+ 			{
+ 				if (entry.mArgument == "update-hook" || entry.mArgument == "pre-update-hook")
+ 				{
+-					RMX_CHECK(entry.mValue.empty(), "Update hook must not have any value", continue);
++					RMX_SOFT_CHECK(entry.mValue.empty(), "Update hook must not have any value", continue);
+ 
+ 					// Create update hook
+ 					Hook& hook = addHook(Hook::Type::PRE_UPDATE, 0);
+@@ -609,7 +609,7 @@ void LemonScriptProgram::collectHooksFromFunctions(const lemon::GlobalsLookup& g
+ 				}
+ 				else if (entry.mArgument == "post-update-hook")
+ 				{
+-					RMX_CHECK(entry.mValue.empty(), "Update hook must not have any value", continue);
++					RMX_SOFT_CHECK(entry.mValue.empty(), "Update hook must not have any value", continue);
+ 
+ 					// Create update hook
+ 					Hook& hook = addHook(Hook::Type::POST_UPDATE, 0);
+@@ -687,7 +687,7 @@ LemonScriptProgram::Hook& LemonScriptProgram::addHook(Hook::Type type, uint32 ad
+ 		hook = mInternal.mAddressHooks.add(address);
+ 		if (nullptr == hook)
+ 		{
+-			RMX_ERROR("Invalid address for hook: " << rmx::hexString(address, 6), );
++			RMX_SOFT_ERROR("Invalid address for hook: " << rmx::hexString(address, 6), );
+ 			static Hook dummy;
+ 			return dummy;
+ 		}
+diff --git a/Oxygen/oxygenengine/source/oxygen/simulation/LemonScriptRuntime.cpp b/Oxygen/oxygenengine/source/oxygen/simulation/LemonScriptRuntime.cpp
+index a8264bc..fd324ff 100644
+--- a/Oxygen/oxygenengine/source/oxygen/simulation/LemonScriptRuntime.cpp
++++ b/Oxygen/oxygenengine/source/oxygen/simulation/LemonScriptRuntime.cpp
+@@ -157,7 +157,7 @@ bool LemonScriptRuntime::callUpdateHook(bool postUpdate)
+ 	const LemonScriptProgram::Hook* hook = mProgram.checkForUpdateHook(postUpdate);
+ 	if (nullptr != hook)
+ 	{
+-		RMX_ASSERT(nullptr != hook->mFunction, "Invalid update hook function");
++		RMX_SOFT_CHECK(nullptr != hook->mFunction, "Invalid update hook function", return false);
+ 		mInternal.mRuntime.callFunction(*hook->mFunction);
+ 		return true;
+ 	}
+@@ -174,6 +174,7 @@ bool LemonScriptRuntime::callAddressHook(uint32 address)
+ 			const lemon::RuntimeFunction** runtimeFunctionPtr = mInternal.mAddressHookLookup.find(address);
+ 			if (nullptr != runtimeFunctionPtr)
+ 			{
++				// [SIGSEGV] Cached pointer; valid only until the program is rebuilt (onProgramUpdated clears it)
+ 				mInternal.mRuntime.callRuntimeFunction(**runtimeFunctionPtr);
+ 			}
+ 			else
+@@ -183,6 +184,8 @@ bool LemonScriptRuntime::callAddressHook(uint32 address)
+ 				if (nullptr == hook)
+ 					return false;
+ 
++				RMX_SOFT_CHECK(nullptr != hook->mFunction, "Invalid address hook function at " << rmx::hexString(address, 8), return false);
++
+ 				if (nullptr != hook->mLabel)
+ 				{
+ 					mInternal.mRuntime.callFunctionAtLabel(*hook->mFunction, *hook->mLabel);
+@@ -190,7 +193,6 @@ bool LemonScriptRuntime::callAddressHook(uint32 address)
+ 				else
+ 				{
+ 					// Try to get the respective runtime function
+-					RMX_ASSERT(nullptr != hook->mFunction, "Invalid address hook function");
+ 					const lemon::RuntimeFunction* runtimeFunction = mInternal.mRuntime.getRuntimeFunction(*hook->mFunction);
+ 					if (nullptr != runtimeFunction)
+ 					{
+@@ -199,8 +201,8 @@ bool LemonScriptRuntime::callAddressHook(uint32 address)
+ 					}
+ 					else
+ 					{
+-						RMX_ASSERT(false, "Unable to get runtime function for address hook at " << rmx::hexString(hook->mAddress, 8));
+-						mInternal.mRuntime.callFunction(*hook->mFunction);
++						RMX_SOFT_ERROR("Unable to get runtime function for address hook at " << rmx::hexString(hook->mAddress, 8), );
++						return false;
+ 					}
+ 				}
+ 			}
+@@ -227,8 +229,8 @@ bool LemonScriptRuntime::callAddressHook(uint32 address)
+ 					}
+ 					else
+ 					{
+-						RMX_ASSERT(false, "Unable to get runtime function for callable address " << rmx::hexString(address, 8));
+-						mInternal.mRuntime.callFunction(*function);
++						RMX_SOFT_ERROR("Unable to get runtime function for callable address " << rmx::hexString(address, 8), );
++						return false;
+ 					}
+ 					break;
+ 				}
+@@ -245,7 +247,7 @@ bool LemonScriptRuntime::callAddressHook(uint32 address)
+ 		default:
+ 		{
+ 			// All others are invalid
+-			RMX_ASSERT(false, "Invalid function address in call: " << rmx::hexString(address, 8));
++			RMX_SOFT_ERROR("Invalid function address in call: " << rmx::hexString(address, 8), );
+ 			break;
+ 		}
+ 	}
+@@ -269,11 +271,11 @@ bool LemonScriptRuntime::callFunctionByNameAtLabel(lemon::FlyweightString functi
+ 	{
+ 		if (labelName.isEmpty())
+ 		{
+-			RMX_ERROR("Failed to call function '" << functionName.getString() << "'", );
++			RMX_SOFT_ERROR("Failed to call function '" << functionName.getString() << "'", );
+ 		}
+ 		else
+ 		{
+-			RMX_ERROR("Failed to call label '" << labelName.getString() << "' in '" << functionName.getString() << "'", );
++			RMX_SOFT_ERROR("Failed to call label '" << labelName.getString() << "' in '" << functionName.getString() << "'", );
+ 		}
+ 	}
+ 	return success;
+@@ -312,7 +314,10 @@ void LemonScriptRuntime::getCallStackWithLabels(CallStackWithLabels& outCallStac
+ 
+ const lemon::Function* LemonScriptRuntime::getCurrentFunction() const
+ {
+-	const lemon::RuntimeFunction* runtimeFunction = mInternal.mRuntime.getMainControlFlow().getCallStack().back().mRuntimeFunction;
++	const CArray<lemon::ControlFlow::State>& callStack = mInternal.mRuntime.getMainControlFlow().getCallStack();
++	if (callStack.count == 0)
++		return nullptr;
++	const lemon::RuntimeFunction* runtimeFunction = callStack.back().mRuntimeFunction;
+ 	return (nullptr == runtimeFunction) ? nullptr : runtimeFunction->mFunction;
+ }
+ 
+diff --git a/librmx/source/rmxbase/base/ErrorHandler.h b/librmx/source/rmxbase/base/ErrorHandler.h
+index 8f2ad39..52fbd6d 100644
+--- a/librmx/source/rmxbase/base/ErrorHandler.h
++++ b/librmx/source/rmxbase/base/ErrorHandler.h
+@@ -53,6 +53,24 @@
+ #define RMX_CHECK(condition, message, reaction)	RMX_CONDITIONAL_ERROR(rmx::ErrorSeverity::ERROR, condition, message, reaction)
+ #define RMX_ERROR(message, reaction)			RMX_CONDITIONAL_ERROR(rmx::ErrorSeverity::ERROR, false, message, reaction)
+ 
++// Log-only checks: no message box, debug break or throw. Logs the first 8 hits per site, then every 4096th.
++#define RMX_SOFT_CHECK(condition, explanation, reaction) \
++{ \
++	if (!(condition)) \
++	{ \
++		static uint32 _hits_ = 0; \
++		++_hits_; \
++		if (_hits_ <= 8 || (_hits_ & 0x0fff) == 0) \
++		{ \
++			std::ostringstream _stream_; \
++			_stream_ << explanation << " (hit " << _hits_ << ")"; \
++			rmx::ErrorHandling::printToLog(rmx::ErrorSeverity::ERROR, _stream_.str()); \
++		} \
++		reaction; \
++	} \
++}
++#define RMX_SOFT_ERROR(message, reaction)	RMX_SOFT_CHECK(false, message, reaction)
++
+ 
+ namespace rmx
+ {

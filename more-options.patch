@@ -1,0 +1,229 @@
+diff --git a/Oxygen/oxygenengine/source/oxygen/application/Configuration.cpp b/Oxygen/oxygenengine/source/oxygen/application/Configuration.cpp
+index 5e2f152..4dee720 100644
+--- a/Oxygen/oxygenengine/source/oxygen/application/Configuration.cpp
++++ b/Oxygen/oxygenengine/source/oxygen/application/Configuration.cpp
+@@ -554,6 +554,7 @@ void Configuration::serializeStandardSettings(JsonSerializer& serializer)
+ 		serializer.serialize("Backdrop", mBackdrop);
+ 		serializer.serialize("PerformanceDisplay", mPerformanceDisplay);
+ 		serializer.serialize("BackgroundBlur", mBackgroundBlur);	// TODO: This should be made an S3AIR-specific game setting
++		serializer.serialize("MirrorMode", mMirrorMode);
+ 		serializer.endObject();
+ 	}
+ 	else if (serializer.isReading())
+diff --git a/Oxygen/oxygenengine/source/oxygen/menu/devmode/windows/GameSimWindow.cpp b/Oxygen/oxygenengine/source/oxygen/menu/devmode/windows/GameSimWindow.cpp
+index c742b12..c0a5673 100644
+--- a/Oxygen/oxygenengine/source/oxygen/menu/devmode/windows/GameSimWindow.cpp
++++ b/Oxygen/oxygenengine/source/oxygen/menu/devmode/windows/GameSimWindow.cpp
+@@ -61,11 +61,21 @@ void GameSimWindow::buildContent()
+ 		simulation.setSpeed(0.2f);
+ 	}
+ 	ImGui::SameLine();
++	if (ImGui::Button("0.5x"))
++	{
++		simulation.setSpeed(0.5f);
++	}
++	ImGui::SameLine();
+ 	if (ImGui::Button("1x"))
+ 	{
+ 		simulation.setSpeed(1.0f);
+ 	}
+ 	ImGui::SameLine();
++	if (ImGui::Button("2x"))
++	{
++		simulation.setSpeed(2.0f);
++	}
++	ImGui::SameLine();
+ 	if (ImGui::Button("3x"))
+ 	{
+ 		simulation.setSpeed(3.0f);
+@@ -86,6 +96,12 @@ void GameSimWindow::buildContent()
+ 		simulation.setSpeed(1000.0f);
+ 	}
+ 
++	float speed = simulation.getSpeed();
++	if (ImGui::SliderFloat("Speed", &speed, 0.05f, 10.0f, "%.2fx", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp))
++	{
++		simulation.setSpeed(speed);
++	}
++
+ 	ImGui::Text("Frame #%d", simulation.getFrameNumber());
+ 
+ 	ImGui::PushItemFlag(ImGuiItemFlags_ButtonRepeat, true);
+diff --git a/Oxygen/oxygenengine/source/oxygen/menu/devmode/windows/SettingsWindow.cpp b/Oxygen/oxygenengine/source/oxygen/menu/devmode/windows/SettingsWindow.cpp
+index d6d533c..ebae99c 100644
+--- a/Oxygen/oxygenengine/source/oxygen/menu/devmode/windows/SettingsWindow.cpp
++++ b/Oxygen/oxygenengine/source/oxygen/menu/devmode/windows/SettingsWindow.cpp
+@@ -13,6 +13,7 @@
+ 
+ #include "oxygen/menu/imgui/ImGuiHelpers.h"
+ #include "oxygen/menu/imgui/ImGuiIntegration.h"
++#include "oxygen/engine/EngineMain.h"
+ 
+ #include <optional>
+ 
+@@ -121,6 +122,33 @@ void SettingsWindow::buildContent()
+ 		}
+ 	}
+ 
++	if (ImGui::CollapsingHeader("Display", 0))
++	{
++		ImGuiHelpers::ScopedIndent si;
++
++		int frameSync = (int)config.mFrameSync;
++		if (ImGui::Combo("Frame Sync", &frameSync, "V-Sync Off\0V-Sync On\0V-Sync + FPS Cap\0Interpolation\0"))
++		{
++			config.mFrameSync = (Configuration::FrameSyncType)frameSync;
++			EngineMain::instance().setVSyncMode(config.mFrameSync);
++		}
++		ImGui::Combo("Upscaling", &config.mUpscaling, "Aspect Fit\0Integer Scale\0Stretch 50%\0Stretch 100%\0");
++		ImGui::Combo("Backdrop", &config.mBackdrop, "Black\0Classic Box 1\0Classic Box 2\0Classic Box 3\0");
++		ImGui::SliderInt("Background Blur", &config.mBackgroundBlur, 0, 4);
++		ImGui::SliderInt("Scanlines (pixel filter)", &config.mScreenFilter.mScanlines, 0, 4);
++		ImGui::Combo("Performance Display", &config.mPerformanceDisplay, "Off\0Framerate\0Full Profiling\0");
++		ImGui::Checkbox("Mirror Mode", &config.mMirrorMode);
++	}
++
++	if (ImGui::CollapsingHeader("Audio", 0))
++	{
++		ImGuiHelpers::ScopedIndent si;
++
++		ImGui::SliderFloat("Master Volume", &config.mAudio.mMasterVolume, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
++		ImGui::SliderFloat("Music Volume", &config.mAudio.mMusicVolume, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
++		ImGui::SliderFloat("Sound Volume", &config.mAudio.mSoundVolume, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
++	}
++
+ 	if (ImGui::CollapsingHeader("Game View Window", 0))
+ 	{
+ 		ImGuiHelpers::ScopedIndent si;
+@@ -241,6 +269,11 @@ void SettingsWindow::buildContent()
+ 	{
+ 		ImGuiHelpers::ScopedIndent si;
+ 
++		ImGui::SliderInt("Simulation Frequency", &config.mSimulationFrequency, 30, 240, "%d Hz", ImGuiSliderFlags_AlwaysClamp);
++		ImGui::SameLine();
++		if (ImGui::Button("60 Hz"))
++			config.mSimulationFrequency = 60;
++
+ 		ImGui::Text("When loading a save state, use mod settings...");
+ 		{
+ 			ImGuiHelpers::ScopedIndent si2;
+diff --git a/Oxygen/sonic3air/source/sonic3air/ConfigurationImpl.cpp b/Oxygen/sonic3air/source/sonic3air/ConfigurationImpl.cpp
+index 60b08bc..6c6e67a 100644
+--- a/Oxygen/sonic3air/source/sonic3air/ConfigurationImpl.cpp
++++ b/Oxygen/sonic3air/source/sonic3air/ConfigurationImpl.cpp
+@@ -134,6 +134,9 @@ void ConfigurationImpl::serializeSettingsInternal(JsonSerializer& serializer)
+ 		mSimulationFrequency = clamp(mSimulationFrequency, 30, 240);
+ 	}
+ 
++	// Menus
++	serializer.serialize("ShowControlsDisplay", mShowControlsDisplay);
++
+ 	// Time Attack
+ 	serializer.serialize("InstantTimeAttackRestart", mInstantTimeAttackRestart);
+ 
+@@ -223,11 +226,17 @@ void ConfigurationImpl::serializeSharedSettingsConfig(JsonSerializer& serializer
+ 		if (serializer.beginObject("DevMode"))
+ 		{
+ 			serializer.serialize("EnforceDebugMode", mDevModeImpl.mEnforceDebugMode);
+-			serializer.serialize("SkipExitConfirmation", mDevModeImpl.SkipExitConfirmation);
+ 			serializer.endObject();
+ 		}
+ 	}
+ 
++	// Changeable in the options menu, so it has to be written as well
++	if (serializer.beginObject("DevMode"))
++	{
++		serializer.serialize("SkipExitConfirmation", mDevModeImpl.SkipExitConfirmation);
++		serializer.endObject();
++	}
++
+ 	// Game server
+ 	if (serializer.beginObject("GameServer"))
+ 	{
+diff --git a/Oxygen/sonic3air/source/sonic3air/menu/options/OptionsConfig.cpp b/Oxygen/sonic3air/source/sonic3air/menu/options/OptionsConfig.cpp
+index 5159df7..8d34010 100644
+--- a/Oxygen/sonic3air/source/sonic3air/menu/options/OptionsConfig.cpp
++++ b/Oxygen/sonic3air/source/sonic3air/menu/options/OptionsConfig.cpp
+@@ -92,6 +92,10 @@ void OptionsConfig::buildSystem()
+ 			.addOption("Full opacity", 1)
+ 			.addOption("Semi-transparent", 2)
+ 			.addOption("Ghost Style", 3);
++
++		configBuilder.addSetting("Off-screen Ghosts", option::OFFSCREEN_GHOSTS)
++			.addOption("Hidden", 0)
++			.addOption("Shown", 1);
+ 	}
+ #endif
+ 
+@@ -108,6 +112,17 @@ void OptionsConfig::buildSystem()
+ 		configBuilder.addSetting("Open Manual", option::_OPEN_MANUAL);
+ 	}
+ 
++	CATEGORY("Menus")
++	{
++		configBuilder.addSetting("Button Hints", option::SHOW_CONTROLS_DISPLAY)
++			.addOption("Off", 0)
++			.addOption("On", 1);
++
++		configBuilder.addSetting("Exit Confirmation", option::SKIP_EXIT_CONFIRMATION)
++			.addOption("On", 0)
++			.addOption("Off", 1);
++	}
++
+ 	CATEGORY("Debugging")
+ 	{
+ 		configBuilder.addSetting("Script Optimization", option::SCRIPT_OPTIMIZATION)
+@@ -153,7 +168,8 @@ void OptionsConfig::buildDisplay()
+ 		configBuilder.addSetting("Frame Sync:", option::FRAME_SYNC)
+ 			.addOption("V-Sync Off", 0)
+ 			.addOption("V-Sync On", 1)
+-			.addOption("V-Sync + FPS Cap", 2);
++			.addOption("V-Sync + FPS Cap", 2)
++			.addOption("Interpolation", (uint32)Configuration::FrameSyncType::FRAME_INTERPOLATION);
+ 
+ 		configBuilder.addSetting("Upscaling:", option::UPSCALING)
+ 			.addOption("Integer Scale", 1)
+@@ -381,6 +397,13 @@ void OptionsConfig::buildVisuals()
+ {
+ 	ConfigBuilder configBuilder(mVisualsOptions);
+ 
++	CATEGORY("Screen Effects")
++	{
++		configBuilder.addSetting("Mirror Mode:", option::MIRROR_MODE)
++			.addOption("Off", 0)
++			.addOption("On", 1);
++	}
++
+ 	CATEGORY("Visual Enhancements")
+ 	{
+ 		configBuilder.addSetting("Character Rotation:", option::ROTATION)
+diff --git a/Oxygen/sonic3air/source/sonic3air/menu/options/OptionsEntry.h b/Oxygen/sonic3air/source/sonic3air/menu/options/OptionsEntry.h
+index 3ab5ca9..c2b24d1 100644
+--- a/Oxygen/sonic3air/source/sonic3air/menu/options/OptionsEntry.h
++++ b/Oxygen/sonic3air/source/sonic3air/menu/options/OptionsEntry.h
+@@ -152,6 +152,11 @@ namespace option
+ 		_OPEN_HOMEPAGE,
+ 		_OPEN_MANUAL,
+ 		_BACK,
++		// Additional options
++		MIRROR_MODE,
++		OFFSCREEN_GHOSTS,
++		SKIP_EXIT_CONFIRMATION,
++
+ 		_NUM
+ 	};
+ }
+diff --git a/Oxygen/sonic3air/source/sonic3air/menu/options/OptionsMenu.cpp b/Oxygen/sonic3air/source/sonic3air/menu/options/OptionsMenu.cpp
+index 2e7f4bf..b72a48d 100644
+--- a/Oxygen/sonic3air/source/sonic3air/menu/options/OptionsMenu.cpp
++++ b/Oxygen/sonic3air/source/sonic3air/menu/options/OptionsMenu.cpp
+@@ -111,6 +111,9 @@ OptionsMenu::OptionsMenu(MenuBackground& menuBackground) :
+ 		setupOptionEntryBool(option::GHOST_SYNC,				&config.mGameServerImpl.mGhostSync.mEnabled);
+ 		setupOptionEntryInt(option::GHOST_SYNC_RENDERING,		&config.mGameServerImpl.mGhostSync.mGhostRendering);
+ 		setupOptionEntryBool(option::SHOW_CONTROLS_DISPLAY,		&config.mShowControlsDisplay);
++		setupOptionEntryBool(option::MIRROR_MODE,				&config.mMirrorMode);
++		setupOptionEntryBool(option::OFFSCREEN_GHOSTS,			&config.mGameServerImpl.mGhostSync.mShowOffscreenGhosts);
++		setupOptionEntryBool(option::SKIP_EXIT_CONFIRMATION,	&config.mDevModeImpl.SkipExitConfirmation);
+ 		setupOptionEntryInt(option::SCRIPT_OPTIMIZATION,		&config.mScriptOptimizationLevel);
+ 		setupOptionEntryBool(option::DEV_MODE,					&config.mDevMode.mEnableAtStartup);
+ 		setupOptionEntryInt(option::GAME_RECORDING_MODE,		&config.mGameRecorder.mRecordingMode);
