@@ -87,14 +87,17 @@ jobs:
 
       - name: Setup Android SDK & NDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0 ndk;29.0.14206865'
 
       - name: Build Android APK
         run: |
-          if [ -f android/gradlew ]; then
-            chmod +x android/gradlew
-            ./android/gradlew -p android assembleDebug
+          android_project="Oxygen/sonic3air/build/_android"
+          if [ -f "$android_project/gradlew" ]; then
+            chmod +x "$android_project/gradlew"
+            "$android_project/gradlew" -p "$android_project" assembleDebug
           else
-            echo "No android/gradlew found; configure NDK/Gradle path here."
+            echo "No $android_project/gradlew found."
             exit 1
           fi
 
@@ -102,4 +105,4 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: sonic3air-android-debug
-          path: android/**/build/outputs/apk/**/*.apk
+          path: Oxygen/sonic3air/build/_android/app/build/outputs/apk/**/*.apk
