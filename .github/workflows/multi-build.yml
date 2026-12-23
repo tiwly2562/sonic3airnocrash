@@ -1,0 +1,105 @@
+name: Multi-Platform Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: 'Build configuration'
+        required: true
+        default: 'Debug'
+        type: choice
+        options:
+          - Debug
+          - Release
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux
+            runs-on: ubuntu-latest
+            generator: Ninja
+            artifact_name: sonic3air-linux
+            artifact_path: dist-linux/*.tar.gz
+          - name: windows
+            runs-on: windows-latest
+            generator: Visual Studio 17 2022
+            artifact_name: sonic3air-windows
+            artifact_path: dist-windows/*.zip
+
+    runs-on: ${{ matrix.runs-on }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Linux deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build libsdl2-dev pkg-config
+
+      - name: Configure
+        run: |
+          cmake -S oxygen/sonic3air -B build -G "${{ matrix.generator }}" -DCMAKE_BUILD_TYPE=${{ inputs.build_type || 'Debug' }}
+
+      - name: Build
+        run: |
+          cmake --build build --config ${{ inputs.build_type || 'Debug' }} -j
+
+      - name: Package Linux
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p dist-linux stage
+          find build -maxdepth 3 -type f -executable -exec cp -t stage/ {} + 2>/dev/null || true
+          tar -czf dist-linux/sonic3air-linux.tar.gz -C stage .
+
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-windows, stage | Out-Null
+          Get-ChildItem -Path build -Recurse -Include *.exe,*.dll | Copy-Item -Destination stage -ErrorAction SilentlyContinue
+          Compress-Archive -Path stage\* -DestinationPath dist-windows\sonic3air-windows.zip -Force
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}-${{ inputs.build_type || 'Debug' }}
+          path: ${{ matrix.artifact_path }}
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Build Android APK
+        run: |
+          if [ -f android/gradlew ]; then
+            chmod +x android/gradlew
+            ./android/gradlew -p android assembleDebug
+          else
+            echo "No android/gradlew found; configure NDK/Gradle path here."
+            exit 1
+          fi
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: sonic3air-android-debug
+          path: android/**/build/outputs/apk/**/*.apk
